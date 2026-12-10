@@ -11,7 +11,8 @@ compatibility_date = "2024-09-01"
 # 敏感变量(如 ADMIN_PASSWORD)请使用「加密变量/Secret」类型
 # [vars]
 # TOKEN = ""          # 必填,订阅入口路径,如 auto
-# SUBAPI = ""         # 必填,订阅转换后端地址,如 sub.example.com
+# SUBAPI = ""         # 必填,订阅转换后端地址(主),如 sub.example.com
+# SUBAPI2 = ""        # 可选,备用订阅转换后端,格式同 SUBAPI;主不可用时自动切换
 # SUBCONFIG = ""      # 可选,转换规则配置文件 URL,不配置使用内置 ACL4SSR 规则
 # SUBNAME = "sub"     # 可选,订阅文件名,默认 sub
 # SUBUPTIME = "6"     # 可选,更新间隔(小时),默认 6

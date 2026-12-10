@@ -14,7 +14,7 @@ const DEFAULT_FILE_NAME = 'sub';              // 订阅文件名,可留空使用
 const DEFAULT_SUB_UPDATE_TIME = 6;            // 订阅更新间隔(小时),可留空使用默认
 
 const SUB_FETCH_TIMEOUT = 10000;              // 单个外部订阅抓取超时(毫秒)
-const SUB_CONVERT_TIMEOUT = 15000;            // 订阅转换后端超时(毫秒)
+const SUB_CONVERT_TIMEOUT = 8000;             // 单次订阅转换超时(毫秒);主备最多 4 次尝试,控制总时长
 const AUTH_TTL = 12 * 60 * 60 * 1000;         // 编辑页登录态有效期(毫秒)
 const MAX_EDIT_BYTES = 512 * 1024;            // 编辑页最大提交体积
 
@@ -28,13 +28,13 @@ export default {
 		const token = url.searchParams.get('token');
 
 		// 必填变量未配置时返回错误提示
-		if (!cfg.token || !cfg.subConverter) {
+		if (!cfg.token || cfg.subConverters.length === 0) {
 			if (url.pathname === '/' || url.pathname === '/favicon.ico') {
 				return htmlResponse(nginxHTML());
 			}
 			const missing = [];
 			if (!cfg.token) missing.push('TOKEN');
-			if (!cfg.subConverter) missing.push('SUBAPI');
+			if (cfg.subConverters.length === 0) missing.push('SUBAPI');
 			return new Response('Error: Missing required environment variable(s): ' + missing.join(', ') + '. Please configure them in Cloudflare Pages settings.', { status: 500 });
 		}
 
@@ -137,20 +137,15 @@ export default {
 		//   2. 外部 Clash/Singbox 结构化订阅原始 URL(用 | 分隔)
 		const 订阅转换URL = buildSourceUrl(url.origin, fakeToken, 结构化订阅URLs);
 
-		// 其他格式调用转换后端:先带 config 转换,失败后去掉 config 再试一次
-		// (绝大多数故障是规则文件不可达,而不是节点无法解析)
+		// 其他格式调用转换后端:主备交替 + 带/不带 config 降级
+		// 顺序:主(带config) → 备(带config) → 主(不带config) → 备(不带config)
+		// 把 hasProxies 校验下沉到每次尝试,后端返回 200 但空壳配置时也会切换
 		let content = '';
 		let convertError = '';
 		try {
-			content = await requestConvert(cfg, 订阅格式, 订阅转换URL, userAgentHeader, true);
-		} catch (primaryError) {
-			convertError = errText(primaryError);
-			try {
-				content = await requestConvert(cfg, 订阅格式, 订阅转换URL, userAgentHeader, false);
-			} catch (secondError) {
-				convertError += ' / ' + errText(secondError);
-				content = '';
-			}
+			content = await requestConvertWithFallback(cfg, 订阅格式, 订阅转换URL, userAgentHeader, true);
+		} catch (e) {
+			convertError = errText(e);
 		}
 
 		if (!content) {
@@ -220,11 +215,17 @@ function safeDecodePath(text) {
 
 function buildRequestConfig(env) {
 	const source = env || {};
-	const api = normalizeSubApi(source.SUBAPI || '');
+	// 主备后端:去重且备用与主机相同时不重复加入
+	const primary = normalizeSubApi(source.SUBAPI || '');
+	const backup = normalizeSubApi(source.SUBAPI2 || '');
+	const converters = [];
+	if (primary.host) converters.push(primary);
+	if (backup.host && (!primary.host || backup.host !== primary.host || backup.protocol !== primary.protocol)) {
+		converters.push(backup);
+	}
 	return {
 		token: String(source.TOKEN == null ? '' : source.TOKEN),
-		subProtocol: api.protocol,
-		subConverter: api.host,
+		subConverters: converters,
 		subConfig: String(source.SUBCONFIG || DEFAULT_SUB_CONFIG),
 		fileName: sanitizeFileName(source.SUBNAME || DEFAULT_FILE_NAME),
 		subUpdateTime: sanitizeUpdateTime(source.SUBUPTIME == null ? DEFAULT_SUB_UPDATE_TIME : source.SUBUPTIME),
@@ -615,22 +616,10 @@ async function convertStructuredSubs(cfg, urls, userAgentHeader) {
 	if (!urls || urls.length === 0) return { links: '' };
 	await Promise.all(urls.map(async (apiUrl) => {
 		try {
-			const query = [
-				'target=v2ray',
-				'url=' + encodeURIComponent(apiUrl),
-				'insert=false',
-				'emoji=false',
-				'list=false',
-				'tfo=false',
-				'scv=true',
-				'fdn=false',
-				'sort=false',
-				'new_name=false'
-			].join('&');
-			const endpoint = `${cfg.subProtocol}://${cfg.subConverter}/sub?${query}`;
-			const resp = await fetchWithTimeout(endpoint, { headers: { 'User-Agent': userAgentHeader || 'v2rayN' } }, SUB_CONVERT_TIMEOUT);
-			if (!resp.ok) throw new Error('subconverter http ' + resp.status);
-			const text = (await resp.text()).trim();
+			// 与主流程共用主备故障转移;target 为 v2ray 时后端返回明文节点
+			const text = await requestConvertWithFallback(cfg, 'v2ray', apiUrl, userAgentHeader, false, {
+				emoji: false, newName: false, validatePlain: true
+			});
 			const plain = extractPlainLinks(text);
 			if (!plain) throw new Error('转换结果无法解析为节点');
 			links.push(plain);
@@ -666,17 +655,19 @@ function buildSourceUrl(origin, fakeToken, structuredUrls) {
 
 function buildSubConverterQuery(cfg, target, sourceUrl, options) {
 	const withConfig = !options || options.withConfig !== false;
+	const emoji = !options || options.emoji !== false;
+	const newName = !options || options.newName !== false;
 	const params = [
 		'target=' + encodeURIComponent(target),
 		'url=' + encodeURIComponent(sourceUrl),
 		'insert=false',
-		'emoji=true',
+		'emoji=' + (emoji ? 'true' : 'false'),
 		'list=false',
 		'tfo=false',
 		'scv=true',
 		'fdn=false',
 		'sort=false',
-		'new_name=true'
+		'new_name=' + (newName ? 'true' : 'false')
 	];
 	// Sing-box 不能直接套用 Clash 的 INI 规则文件:多数后端缺少 Sing-box 专用模板会直接 500,
 	// 这里跳过 config 参数,让后端生成标准的 Sing-box 基础结构
@@ -689,14 +680,44 @@ function buildSubConverterQuery(cfg, target, sourceUrl, options) {
 	return params.join('&');
 }
 
-async function requestConvert(cfg, target, sourceUrl, userAgentHeader, withConfig) {
-	const query = buildSubConverterQuery(cfg, target, sourceUrl, { withConfig });
-	const endpoint = `${cfg.subProtocol}://${cfg.subConverter}/sub?${query}`;
+async function requestConvert(cfg, converter, target, sourceUrl, userAgentHeader, withConfig, extraOptions) {
+	const query = buildSubConverterQuery(cfg, target, sourceUrl, Object.assign({ withConfig }, extraOptions || {}));
+	const endpoint = `${converter.protocol}://${converter.host}/sub?${query}`;
 	const resp = await fetchWithTimeout(endpoint, { headers: { 'User-Agent': userAgentHeader || 'v2rayN' } }, SUB_CONVERT_TIMEOUT);
 	if (!resp.ok) throw new Error('subconverter http ' + resp.status);
 	const text = await resp.text();
 	if (!text || !text.trim()) throw new Error('subconverter 返回空内容');
 	return text;
+}
+
+// 主备故障转移:按 [主,备] × [带config,不带config] 顺序尝试。
+// 前一轮用主后端(带config),失败切备用(带config);两后端都失败后进入不带 config 的第二轮,
+// 再次按 [主,备] 顺序,即"第二个也不行再回到第一个"。
+// validate:每次成功后校验结果,避免 200 空壳配置阻断切换。
+async function requestConvertWithFallback(cfg, target, sourceUrl, userAgentHeader, withConfig, extraOptions) {
+	const opts = extraOptions || {};
+	const errors = [];
+	// withConfig 为 false 时只跑不带 config 的一轮,避免重复请求
+	const rounds = withConfig === false ? [false] : [true, false];
+	for (const useConfig of rounds) {
+		for (const converter of cfg.subConverters) {
+			const label = `${converter.protocol}://${converter.host}${useConfig ? '' : ' (no config)'}`;
+			try {
+				const text = await requestConvert(cfg, converter, target, sourceUrl, userAgentHeader, useConfig, opts);
+				if (opts.validatePlain) {
+					if (!extractPlainLinks(text)) throw new Error('转换结果无法解析为节点');
+				} else if (!hasProxies(text, target)) {
+					throw new Error('转换结果不包含任何代理节点');
+				}
+				return text;
+			} catch (e) {
+				const msg = label + ': ' + errText(e);
+				errors.push(msg);
+				console.error('订阅转换失败:', msg);
+			}
+		}
+	}
+	throw new Error(errors.join(' / '));
 }
 
 // ================= 转换结果校验 =================
@@ -788,7 +809,7 @@ function buildFailureResponse(cfg, format, plainNodes, errMsg) {
 		'订阅转换失败: ' + (errMsg || '未知错误'),
 		'本地可用明文节点数量: ' + parsed.nodes.length,
 		'无法在转换后端不可用的情况下生成 ' + format + ' 配置。',
-		'请检查 SUBAPI / SUBCONFIG 是否可访问,或改用 base64 订阅(?b64=1)。'
+		'请检查 SUBAPI / SUBAPI2 / SUBCONFIG 是否可访问,或改用 base64 订阅(?b64=1)。'
 	].join('\n');
 	return new Response(detail, {
 		status: 502,
