@@ -112,7 +112,7 @@ export default {
 		// 但显式的格式参数(?clash=1 / ?b64=1 等)优先,方便在浏览器中直接预览订阅
 		const queryFormat = detectQueryFormat(url);
 		const isEditPageRequest = request.method === 'POST'
-			|| (userAgent.includes('mozilla') && !isProxyClientUA(userAgent) && !queryFormat);
+			|| (isRealBrowserUA(userAgent) && !queryFormat);
 		if (cfg.kv && isEditPageRequest) {
 			return editPage(request, cfg, url);
 		}
@@ -445,9 +445,19 @@ function detectQueryFormat(url) {
 	return null;
 }
 
-// 常见代理客户端 UA 特征:Electron 客户端的 UA 也带 Mozilla,不能只凭 Mozilla 判定为浏览器
+// 常见代理客户端 UA 特征:多数客户端(Electron/WebView)的 UA 也带 Mozilla,
+// 不能只凭 Mozilla 判定为浏览器。Nailink 形如 Mozilla/5.0 (...) Nailink/0.6.94。
 function isProxyClientUA(ual) {
-	return /(mihomo|clash|v2ray|v2rayn|v2rayng|nekobox|nekoray|shadowrocket|shadowsocks|ssray|v2box|sagernet|sing-?box|surfboard|surge|quantumult|loon|stash|karing|hiddify|dlercloud|subconverter)/i.test(String(ual == null ? '' : ual));
+	return /(mihomo|clash|v2ray|v2rayn|v2rayng|nekobox|nekoray|shadowrocket|shadowsocks|ssray|v2box|sagernet|sing-?box|surfboard|surge|quantumult|loon|stash|karing|hiddify|dlercloud|nailink|subconverter)/i.test(String(ual == null ? '' : ual));
+}
+
+// 真正的浏览器:带 Mozilla 且有 Chrome/Firefox/Safari/Edg 等引擎标识,
+// 并且不是代理客户端。只有它才返回订阅编辑页。
+function isRealBrowserUA(ual) {
+	const text = String(ual == null ? '' : ual).toLowerCase();
+	return text.includes('mozilla')
+		&& /(chrome|chromium|firefox|safari|edg|opr|version)/.test(text)
+		&& !isProxyClientUA(text);
 }
 
 function detectUAFormat(userAgent) {
