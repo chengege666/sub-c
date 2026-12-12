@@ -456,7 +456,7 @@ function isProxyClientUA(ual) {
 function isRealBrowserUA(ual) {
 	const text = String(ual == null ? '' : ual).toLowerCase();
 	return text.includes('mozilla')
-		&& /(chrome|chromium|firefox|safari|edg|opr|version)/.test(text)
+		&& /(chrome|chromium|firefox|safari|edg|opr\/|version)/.test(text)
 		&& !isProxyClientUA(text);
 }
 
