@@ -106,9 +106,14 @@ export default {
 
 		// 真实 TOKEN 入口
 		// 绑定 KV 时,浏览器访问返回编辑页(含 POST 请求的密码校验/保存)
+		// 注意:mihomo-party / Clash Verge 等 Electron 客户端的 UA 也带 Mozilla,
+		// 必须先排除常见代理客户端,否则客户端拉订阅会被误判成浏览器,拿到编辑页 HTML,
+		// 表现为客户端报「订阅缺少 proxies 节点列表」。
 		// 但显式的格式参数(?clash=1 / ?b64=1 等)优先,方便在浏览器中直接预览订阅
 		const queryFormat = detectQueryFormat(url);
-		if (cfg.kv && userAgent.includes('mozilla') && (request.method === 'POST' || !queryFormat)) {
+		const isEditPageRequest = request.method === 'POST'
+			|| (userAgent.includes('mozilla') && !isProxyClientUA(userAgent) && !queryFormat);
+		if (cfg.kv && isEditPageRequest) {
 			return editPage(request, cfg, url);
 		}
 
@@ -440,9 +445,16 @@ function detectQueryFormat(url) {
 	return null;
 }
 
+// 常见代理客户端 UA 特征:Electron 客户端的 UA 也带 Mozilla,不能只凭 Mozilla 判定为浏览器
+function isProxyClientUA(ual) {
+	return /(mihomo|clash|v2ray|v2rayn|v2rayng|nekobox|nekoray|shadowrocket|shadowsocks|ssray|v2box|sagernet|sing-?box|surfboard|surge|quantumult|loon|stash|karing|hiddify|dlercloud|subconverter)/i.test(String(ual == null ? '' : ual));
+}
+
 function detectUAFormat(userAgent) {
 	const ual = String(userAgent == null ? '' : userAgent).toLowerCase();
-	if (!ual || ual === 'null' || ual.includes('mozilla')) return null;
+	if (!ual || ual === 'null') return null;
+	// 普通浏览器交给默认格式;代理客户端(即使带 Mozilla)继续识别
+	if (ual.includes('mozilla') && !isProxyClientUA(ual)) return null;
 	// ---- 明确要求 base64 的通用客户端(放前面,避免被 clash UA 误匹配)----
 	if (
 		ual.includes('v2rayn') ||
